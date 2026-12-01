@@ -1,5 +1,5 @@
 """
-소수몽키 백엔드 — Day 3 (v3, Render 실측 반영 최종)
+소수몽키 백엔드 — Day 4 (/history 추가: 일별 종가 + MA50/MA200 + 골든/데드크로스)
 Render IP 실측 결론:
   ✅ 작동: income_stmt / balance_sheet / quarterly_* / history / dividends / fast_info
   ⚠️ history_metadata: 단독 접근 시 간헐 차단 → .history()를 먼저 부르면 그 응답에서 안정적으로 채워짐
@@ -225,6 +225,68 @@ def quote():
 
         out["_diag"] = diag
         return jsonify(out)
+
+    except Exception as e:
+        return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
+
+
+def fv(x):
+    return None if x is None or pd.isna(x) else round(float(x), 4)
+
+
+@app.route("/history")
+def history():
+    """Day 4: 일별 종가 + MA50/MA200 (서버 계산) + 골든/데드크로스 판정."""
+    symbol = (request.args.get("ticker") or "").strip().upper()
+    if not symbol:
+        return jsonify({"ok": False, "error": "ticker 파라미터가 필요합니다. 예: /history?ticker=AAPL"}), 400
+
+    try:
+        hist = yf.Ticker(symbol).history(period="2y", auto_adjust=True)
+        if hist is None or hist.empty or "Close" not in hist:
+            return jsonify({"ok": False, "ticker": symbol,
+                            "error": "yfinance 일별 데이터 없음(차단 의심). Render 로그 확인."}), 502
+
+        close = hist["Close"].dropna()
+        ma50 = close.rolling(50).mean()
+        ma200 = close.rolling(200).mean()
+
+        # MA50 - MA200 부호 변화 지점 찾기 (MA200이 계산되는 구간만)
+        diff = (ma50 - ma200).dropna()
+        d = diff.values
+        dates = diff.index
+        last_cross = None
+        for i in range(len(d) - 1, 0, -1):
+            if d[i - 1] * d[i] < 0:
+                last_cross = {
+                    "type": "golden" if d[i] > 0 else "dead",
+                    "date": dates[i].strftime("%Y-%m-%d"),
+                    "sessionsAgo": int(len(d) - 1 - i),
+                }
+                break
+
+        trend = None
+        if len(d) > 0:
+            trend = "above" if d[-1] > 0 else "below"  # MA50 > MA200 이면 "above"
+
+        tail = pd.DataFrame({"close": close, "ma50": ma50, "ma200": ma200}).tail(252)
+        series = [
+            {"date": idx.strftime("%Y-%m-%d"), "close": fv(r.close), "ma50": fv(r.ma50), "ma200": fv(r.ma200)}
+            for idx, r in tail.iterrows()
+        ]
+
+        return jsonify({
+            "ok": True, "ticker": symbol,
+            "asOf": close.index[-1].strftime("%Y-%m-%d"),
+            "lastClose": fv(close.iloc[-1]),
+            "ma50": fv(ma50.iloc[-1]),
+            "ma200": fv(ma200.iloc[-1]),
+            "trend": trend,                 # MA50 vs MA200 현재 위치: above / below / null(데이터 부족)
+            "lastCross": last_cross,        # 최근 골든/데드크로스 (없으면 null)
+            "sessions": len(close),
+            "series": series,               # 최근 252거래일
+            "source": "yfinance(history 2y)",
+        })
 
     except Exception as e:
         return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
