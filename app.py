@@ -292,6 +292,80 @@ def history():
         return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
 
 
+def news_items(t, limit=6):
+    """Day 5: 뉴스 최대 limit건. yfinance 신/구 포맷 모두 처리."""
+    from datetime import datetime, timezone
+    out = []
+    for n in (t.news or []):
+        c = n.get("content") or n
+        title = c.get("title") or n.get("title")
+        if not title:
+            continue
+        link = ((c.get("canonicalUrl") or {}).get("url")
+                or (c.get("clickThroughUrl") or {}).get("url")
+                or n.get("link"))
+        publisher = (c.get("provider") or {}).get("displayName") or n.get("publisher")
+        published = c.get("pubDate") or c.get("displayTime")
+        if not published and n.get("providerPublishTime"):
+            published = datetime.fromtimestamp(n["providerPublishTime"], tz=timezone.utc).isoformat()
+        out.append({"title": title, "publisher": publisher, "link": link, "published": published})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def consensus_info(t, diag):
+    """Day 5: 애널리스트 목표가 + 추천 분포(최근 0m). 실패 필드는 None."""
+    res = {"priceTargets": None, "ratings": None}
+    try:
+        apt = t.analyst_price_targets or {}
+        res["priceTargets"] = {k: num(apt.get(k)) for k in ("current", "low", "high", "mean", "median")}
+        diag["analystPriceTargets"] = "ok"
+    except Exception as e:
+        diag["analystPriceTargets"] = f"ERR {type(e).__name__}"
+    try:
+        rs = t.recommendations_summary
+        row = rs[rs["period"] == "0m"].iloc[0]
+        res["ratings"] = {k: int(row[k]) for k in ("strongBuy", "buy", "hold", "sell", "strongSell") if k in row}
+        diag["recommendationsSummary"] = "ok"
+    except Exception as e:
+        diag["recommendationsSummary"] = f"ERR {type(e).__name__}"
+    return res
+
+
+@app.route("/extra")
+def extra():
+    symbol = (request.args.get("ticker") or "").strip().upper()
+    if not symbol:
+        return jsonify({"ok": False, "error": "ticker 파라미터가 필요합니다. 예: /extra?ticker=AAPL"}), 400
+
+    diag = {}
+    try:
+        t = yf.Ticker(symbol)
+        try:
+            news = news_items(t)
+            diag["news"] = "ok"
+        except Exception as e:
+            news = []
+            diag["news"] = f"ERR {type(e).__name__}"
+        cons = consensus_info(t, diag)
+
+        if not news and cons["priceTargets"] is None and cons["ratings"] is None:
+            return jsonify({"ok": False, "ticker": symbol,
+                            "error": "뉴스·컨센서스 데이터 없음(차단 의심). Render 로그 확인.",
+                            "_diag": diag}), 502
+
+        return jsonify({
+            "ok": True, "ticker": symbol,
+            "news": news,                  # 최대 6건
+            "consensus": cons,             # priceTargets / ratings (실패 시 null)
+            "source": "yfinance(news, analyst)",
+            "_diag": diag,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
+
+
 @app.route("/diag")
 def diag():
     symbol = (request.args.get("ticker") or "AAPL").strip().upper()
