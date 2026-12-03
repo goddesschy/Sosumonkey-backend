@@ -292,11 +292,11 @@ def history():
         return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
 
 
-def news_items(t, limit=6):
+def news_items(raw, limit=6):
     """Day 5: 뉴스 최대 limit건. yfinance 신/구 포맷 모두 처리."""
     from datetime import datetime, timezone
     out = []
-    for n in (t.news or []):
+    for n in raw:
         c = n.get("content") or n
         title = c.get("title") or n.get("title")
         if not title:
@@ -342,12 +342,19 @@ def extra():
     diag = {}
     try:
         t = yf.Ticker(symbol)
+        news = []
         try:
-            news = news_items(t)
+            news = news_items(t.news or [])
             diag["news"] = "ok"
         except Exception as e:
-            news = []
-            diag["news"] = f"ERR {type(e).__name__}"
+            diag["news"] = f"ERR {type(e).__name__}: {str(e)[:160]}"
+        if not news:
+            # 대체 경로: yfinance 검색 엔드포인트의 뉴스
+            try:
+                news = news_items(yf.Search(symbol, news_count=6).news or [])
+                diag["newsFallback"] = f"search {len(news)}"
+            except Exception as e:
+                diag["newsFallback"] = f"ERR {type(e).__name__}: {str(e)[:160]}"
         cons = consensus_info(t, diag)
 
         if not news and cons["priceTargets"] is None and cons["ratings"] is None:
