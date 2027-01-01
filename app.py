@@ -500,7 +500,7 @@ def vix_info():
 
 def hy_info():
     """교재 4강 기준 + 엑셀 역발상 판독기 구간. 추세 구간은 최근 1년 고점·저점으로 판정."""
-    s = fred("BAMLH0A0HYM2")
+    s = cached("fred:hy", 3600, lambda: fred("BAMLH0A0HYM2"))
     y = s[s.index >= s.index[-1] - pd.Timedelta(days=365)]
     v, hi, lo = float(s.iloc[-1]), float(y.max()), float(y.min())
     if v <= 3: score = 5
@@ -510,6 +510,41 @@ def hy_info():
     else: score = 3
     return {"value": fv(v), "date": s.index[-1].strftime("%Y-%m-%d"), "high1y": fv(hi), "low1y": fv(lo),
             "score": score, "series": points(y, 260)}
+
+
+def fg_info():
+    """공포·탐욕 자체 계산(0 공포~100 탐욕). CNN 지수가 아니다.
+    각 재료가 최근 1년(252거래일) 안에서 몇 번째 위치인지(백분위)를 0~100으로 바꿔 평균한다."""
+    def rank(s, invert=False):
+        y = s.dropna().tail(252)
+        if len(y) < 200:
+            raise ValueError("1년치 자료 부족")
+        p = 100 * float((y <= y.iloc[-1]).mean())
+        return 100 - p if invert else p
+    def momentum():
+        c = daily_close("^GSPC", "2y")
+        return rank(c / c.rolling(125).mean())
+    def vix():
+        c = daily_close("^VIX", "2y")
+        return rank(c / c.rolling(50).mean(), True)
+    def haven():
+        j = pd.concat([daily_close("SPY", "2y"), daily_close("TLT", "2y")], axis=1, join="inner").pct_change(20)
+        return rank(j.iloc[:, 0] - j.iloc[:, 1])
+    jobs = (("S&P 500 추세 (125일선 대비)", momentum), ("VIX (50일 평균 대비)", vix), ("주식과 국채 20일 수익률 차이", haven),
+            ("하이일드 스프레드", lambda: rank(cached("fred:hy", 3600, lambda: fred("BAMLH0A0HYM2")), True)),
+            ("50일선 위 종목 비율", lambda: breadth_info()["above50"]))
+    items, errors = [], {}
+    with ThreadPoolExecutor(3) as ex:
+        for name, f in [(n, ex.submit(fn)) for n, fn in jobs]:
+            try:
+                items.append({"name": name, "score": round(f.result(), 1)})
+            except Exception as e:
+                errors[name] = f"{type(e).__name__}: {str(e)[:120]}"
+                items.append({"name": name, "score": None})
+    got = [i["score"] for i in items if i["score"] is not None]
+    if len(got) < 3:
+        raise ValueError(str(errors))
+    return {"value": round(sum(got) / len(got), 1), "used": len(got), "total": len(items), "items": items, "errors": errors}
 
 
 def asof(s, days):
@@ -548,9 +583,9 @@ def liquidity_info():
 def market():
     """전체 시장 페이지용. 못 받은 지표는 null + _diag에 사유."""
     out, diag_ = {"ok": True, "updated": pd.Timestamp.now(tz="UTC").isoformat()}, {}
-    jobs = (("vix", 300, vix_info), ("hy", 3600, hy_info), ("liquidity", 1800, liquidity_info),
+    jobs = (("vix", 300, vix_info), ("hy", 3600, hy_info), ("liquidity", 1800, liquidity_info), ("fg", 900, fg_info),
             ("breadth", 0, breadth_info), ("pe", 0, pe_info), ("heatmap", 0, heatmap_info))
-    with ThreadPoolExecutor(4) as ex:  # Render 30초 제한 안에 끝나도록 동시에 받는다
+    with ThreadPoolExecutor(5) as ex:  # Render 30초 제한 안에 끝나도록 동시에 받는다
         futs = {k: ex.submit(cached, k, ttl, fn) if ttl else ex.submit(fn) for k, ttl, fn in jobs}
         for key, f in futs.items():
             try:
