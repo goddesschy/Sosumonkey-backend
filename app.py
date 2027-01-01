@@ -513,6 +513,23 @@ def hy_info():
 
 
 def fg_info():
+    """FearGreedChart 공개 API(키 없음)를 먼저 쓰고, 안 되면 자체 계산. CNN 지수가 아니다."""
+    try:
+        r = requests.get("https://feargreedchart.com/api/?action=all", timeout=8)
+        r.raise_for_status()
+        s = r.json()["score"]
+        v = float(s["score"])
+        if not 0 <= v <= 100:
+            raise ValueError("범위 밖 값")
+        ko = {"VOLATILITY": "VIX (20일 평균 대비)", "MOMENTUM": "S&P 500 추세 (125일선 대비)", "PUT/CALL": "VIX와 3개월 VIX 비교",
+              "SAFE HAVEN": "주식과 국채 20일 수익률 차이", "JUNK BONDS": "하이일드와 우량 회사채 비교"}
+        items = [{"name": ko.get(c["name"], str(c["name"])), "score": num(c["val"]), "weight": num(c.get("wt"))} for c in s["components"]]
+        return {"value": v, "source": "FearGreedChart", "items": items, "errors": {}}
+    except Exception as e:
+        return dict(fg_self(), source="self", sourceError=f"{type(e).__name__}: {str(e)[:120]}")
+
+
+def fg_self():
     """공포·탐욕 자체 계산(0 공포~100 탐욕). CNN 지수가 아니다.
     각 재료가 최근 1년(252거래일) 안에서 몇 번째 위치인지(백분위)를 0~100으로 바꿔 평균한다."""
     def rank(s, invert=False):
