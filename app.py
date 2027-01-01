@@ -13,9 +13,14 @@ Render IP 실측 결론:
 단위: operatingMargin/roe/revenueGrowth = 소수 / dividendYield/debtToEquity/expenseRatio = 퍼센트값
 """
 
+import io
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
+import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import yfinance as yf
@@ -371,6 +376,243 @@ def extra():
         })
     except Exception as e:
         return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {e}"}), 502
+
+
+# ── Day 6: 모바일 계기판용 /market, /candles ─────────────────────────────
+_cache = {}
+_locks = {}
+_locks_guard = threading.Lock()
+
+
+def cached(key, ttl, fn):
+    """성공 결과만 ttl초 보관. 실패하면 이전 값을 돌려주고, 없으면 예외를 그대로 올린다."""
+    with _locks_guard:
+        lock = _locks.setdefault(key, threading.Lock())
+    with lock:  # 같은 자료를 동시에 두 번 받지 않게
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+        try:
+            val = fn()
+        except Exception:
+            if hit:
+                return hit[1]
+            raise
+        if len(_cache) > 60:
+            for k in [k for k in list(_cache) if k.startswith("px:")][:30]:
+                _cache.pop(k, None)
+        _cache[key] = (time.time(), val)
+        return val
+
+
+def fetch_csv(url):
+    r = requests.get(url, timeout=20)
+    r.raise_for_status()
+    return pd.read_csv(io.StringIO(r.text))
+
+
+def fred(series, days=800):
+    start = (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    df = fetch_csv(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}&cosd={start}")
+    s = pd.to_numeric(df[series], errors="coerce")
+    s.index = pd.to_datetime(df.iloc[:, 0])
+    s = s.dropna()
+    if s.empty:
+        raise ValueError(f"{series} 빈 응답")
+    return s
+
+
+def daily_close(symbol, period="1y"):
+    h = yf.Ticker(symbol).history(period=period)
+    if h is None or h.empty:
+        raise ValueError(f"{symbol} 빈 응답")
+    c = h["Close"].dropna()
+    c.index = c.index.tz_localize(None)
+    return c
+
+
+def sp500():
+    df = fetch_csv("https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv")
+    return {s.replace(".", "-"): sec for s, sec in zip(df["Symbol"], df["GICS Sector"])}
+
+
+def us_quotes():
+    """시총 20억 달러 이상 미국 종목 시세 (Yahoo 스크리너)."""
+    from yfinance import EquityQuery as Q
+    q = Q("and", [Q("eq", ["region", "us"]), Q("gt", ["intradaymarketcap", 2e9])])
+    keep = ("shortName", "regularMarketPrice", "regularMarketChangePercent", "marketCap", "fiftyDayAverage",
+            "twoHundredDayAverage", "forwardPE", "trailingPE", "epsForward", "epsTrailingTwelveMonths", "regularMarketTime")
+    def page(off):
+        return yf.screen(q, size=250, offset=off, sortField="intradaymarketcap", sortAsc=False)
+    first = page(0)
+    with ThreadPoolExecutor(3) as ex:
+        rest = list(ex.map(page, range(250, min(first["total"], 6000), 250)))
+    out = {x["symbol"]: {k: x.get(k) for k in keep} for r in [first] + rest for x in r["quotes"]}
+    if not out:
+        raise ValueError("스크리너 빈 응답")
+    return out
+
+
+def members():
+    sec = cached("sp500", 86400, sp500)
+    qs = cached("quotes", 600, us_quotes)
+    return [dict(qs[s], symbol=s, sector=sec[s]) for s in sec if s in qs], len(sec)
+
+
+DUP_CLASS = {"GOOG", "FOX", "NWS"}  # 같은 회사의 두 번째 주식 (시총 중복 방지)
+
+
+def breadth_info():
+    ms, total = members()
+    def pct(f):
+        h = [m for m in ms if m.get(f) and m.get("regularMarketPrice")]
+        return round(100 * sum(m["regularMarketPrice"] > m[f] for m in h) / len(h), 1)
+    return {"above50": pct("fiftyDayAverage"), "above200": pct("twoHundredDayAverage"), "n": len(ms), "total": total}
+
+
+def pe_info():
+    ms, total = members()
+    # 적자 예상 종목도 이익 합계에 그대로 포함 (지수 P/E = 시총 합 / 이익 합)
+    h = [m for m in ms if m["symbol"] not in DUP_CLASS and m.get("forwardPE") and m.get("marketCap")]
+    return {"value": round(sum(m["marketCap"] for m in h) / sum(m["marketCap"] / m["forwardPE"] for m in h), 2),
+            "n": len(h), "total": total}
+
+
+def heatmap_info(n=70):
+    ms, _ = members()
+    ms = sorted((m for m in ms if m["symbol"] not in DUP_CLASS and m.get("marketCap")), key=lambda m: -m["marketCap"])[:n]
+    out = {}
+    for m in ms:
+        out.setdefault(m["sector"], []).append(
+            {"s": m["symbol"], "n": m["shortName"], "m": m["marketCap"], "c": fv(m["regularMarketChangePercent"])})
+    t = max((m.get("regularMarketTime") or 0) for m in ms)
+    return {"time": t or None, "sectors": [{"name": k, "stocks": v} for k, v in out.items()]}
+
+
+def points(s, n):
+    return [[i.strftime("%Y-%m-%d"), fv(v)] for i, v in s.tail(n).items()]
+
+
+def vix_info():
+    s = daily_close("^VIX", "6mo")
+    return {"value": fv(s.iloc[-1]), "prev": fv(s.iloc[-2]), "date": s.index[-1].strftime("%Y-%m-%d"), "series": points(s, 90)}
+
+
+def hy_info():
+    """교재 4강 기준 + 엑셀 역발상 판독기 구간. 추세 구간은 최근 1년 고점·저점으로 판정."""
+    s = fred("BAMLH0A0HYM2")
+    y = s[s.index >= s.index[-1] - pd.Timedelta(days=365)]
+    v, hi, lo = float(s.iloc[-1]), float(y.max()), float(y.min())
+    if v <= 3: score = 5
+    elif hi >= 5 and v <= hi - 1: score = 1
+    elif v >= 5: score = 2
+    elif v >= lo + 1: score = 4
+    else: score = 3
+    return {"value": fv(v), "date": s.index[-1].strftime("%Y-%m-%d"), "high1y": fv(hi), "low1y": fv(lo),
+            "score": score, "series": points(y, 260)}
+
+
+def asof(s, days):
+    p = s[s.index <= s.index[-1] - pd.Timedelta(days=days)]
+    return float(p.iloc[-1])
+
+
+def liquidity_info():
+    """유동성 지수 0~7. 못 받은 항목은 ok=null로 남기고 available에서 뺀다."""
+    items, errors = [], {}
+    def add(name, loader):
+        try:
+            s = loader()
+        except Exception as e:
+            errors[name] = f"{type(e).__name__}: {str(e)[:120]}"
+            s = None
+        for label, d in (("1주", 7), ("1개월", 30)):
+            items.append({"name": name, "label": label, "now": fv(s.iloc[-1]) if s is not None else None,
+                          "then": fv(asof(s, d)) if s is not None else None,
+                          "ok": bool(s.iloc[-1] < asof(s, d)) if s is not None else None})
+        return s
+    ten = add("10년 금리", lambda: fred("DGS10", 120))
+    # 마디선(교재 1강): 최근 1개월 안에 금리가 새 정수 %대로 올라섰으면 0
+    items.insert(2, {"name": "10년 금리", "label": "마디선", "now": fv(ten.iloc[-1]) if ten is not None else None,
+                     "then": fv(asof(ten, 30)) if ten is not None else None,
+                     "ok": bool(np.floor(ten.iloc[-1]) <= np.floor(asof(ten, 30))) if ten is not None else None})
+    add("달러(DXY)", lambda: daily_close("DX-Y.NYB", "3mo"))
+    add("금융상황(NFCI)", lambda: fred("NFCI", 120))
+    got = [i for i in items if i["ok"] is not None]
+    if not got:
+        raise ValueError(str(errors))
+    return {"score": sum(i["ok"] for i in got), "available": len(got), "max": 7, "items": items, "errors": errors}
+
+
+@app.route("/market")
+def market():
+    """전체 시장 페이지용. 못 받은 지표는 null + _diag에 사유."""
+    out, diag_ = {"ok": True, "updated": pd.Timestamp.now(tz="UTC").isoformat()}, {}
+    jobs = (("vix", 300, vix_info), ("hy", 3600, hy_info), ("liquidity", 1800, liquidity_info),
+            ("breadth", 0, breadth_info), ("pe", 0, pe_info), ("heatmap", 0, heatmap_info))
+    with ThreadPoolExecutor(4) as ex:  # Render 30초 제한 안에 끝나도록 동시에 받는다
+        futs = {k: ex.submit(cached, k, ttl, fn) if ttl else ex.submit(fn) for k, ttl, fn in jobs}
+        for key, f in futs.items():
+            try:
+                out[key] = f.result()
+            except Exception as e:
+                out[key] = None
+                diag_[key] = f"{type(e).__name__}: {str(e)[:160]}"
+    out["_diag"] = diag_
+    return jsonify(out)
+
+
+def price_daily(symbol):
+    h = yf.Ticker(symbol).history(period="10y", auto_adjust=True)
+    if h is None or h.empty:
+        raise ValueError("일별 데이터 없음")
+    h = h[["Open", "High", "Low", "Close", "Volume"]].dropna()
+    h.index = h.index.tz_localize(None)
+    return h
+
+
+def rsi14(c):
+    d = c.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    return 100 - 100 / (1 + up / dn)
+
+
+@app.route("/candles")
+def candles():
+    """일·주·월 캔들 + 이동평균. 주봉·월봉은 일봉을 묶어 계산. 종목 판독기용 수치도 함께."""
+    symbol = (request.args.get("ticker") or "").strip().upper()
+    tf = (request.args.get("tf") or "d").lower()
+    if not re.fullmatch(r"[A-Z0-9.\-^=]{1,12}", symbol) or tf not in ("d", "w", "m"):
+        return jsonify({"ok": False, "error": "예: /candles?ticker=AAPL&tf=d|w|m"}), 400
+    try:
+        h = cached("px:" + symbol, 600, lambda: price_daily(symbol))
+        agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        b = h if tf == "d" else h.resample("W-FRI" if tf == "w" else "ME").agg(agg).dropna()
+        mas = {"d": (20, 50, 200), "w": (10, 40), "m": (12,)}[tf]  # 교재: 50일=10주, 200일=40주
+        keep = {"d": 130, "w": 104, "m": 96}[tf]
+        ma = {str(n): [fv(x) for x in b["Close"].rolling(n).mean().tail(keep)] for n in mas}
+        rows = [[i.strftime("%Y-%m-%d"), fv(r.Open), fv(r.High), fv(r.Low), fv(r.Close), int(r.Volume)]
+                for i, r in b.tail(keep).iterrows()]
+        c = h["Close"]
+        last, hi52 = float(c.iloc[-1]), float(h["High"].tail(252).max())
+        m50, m200 = c.rolling(50).mean().iloc[-1], c.rolling(200).mean().iloc[-1]
+        stats = {"price": fv(last), "prev": fv(c.iloc[-2]) if len(c) > 1 else None, "date": h.index[-1].strftime("%Y-%m-%d"),
+                 "high52": fv(hi52), "drawdown": fv((last / hi52 - 1) * 100), "rsi": fv(rsi14(c).iloc[-1]),
+                 "gap50": fv((last / m50 - 1) * 100), "gap200": fv((last / m200 - 1) * 100)}
+        val = {"name": None, "trailingPE": None, "forwardPE": None, "growth": None, "peg": None}
+        try:
+            q = cached("quotes", 600, us_quotes).get(symbol)
+            if q:
+                e0, e1, pe = num(q["epsTrailingTwelveMonths"]), num(q["epsForward"]), num(q["trailingPE"])
+                g = (e1 / e0 - 1) * 100 if e0 and e1 and e0 > 0 else None
+                val = {"name": q["shortName"], "trailingPE": fv(pe), "forwardPE": fv(num(q["forwardPE"])), "growth": fv(g),
+                       "peg": fv(pe / g) if pe and g and g > 0 else None}  # PEG = P/E ÷ 향후 1년 예상 EPS 성장률(%)
+        except Exception as e:
+            val["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        return jsonify({"ok": True, "ticker": symbol, "tf": tf, "candles": rows, "ma": ma, "stats": stats, "valuation": val})
+    except Exception as e:
+        return jsonify({"ok": False, "ticker": symbol, "error": f"{type(e).__name__}: {str(e)[:200]}"}), 502
 
 
 @app.route("/diag")
